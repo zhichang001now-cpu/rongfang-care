@@ -10,6 +10,7 @@ interface Message {
   text: string;
 }
 
+// ─── Typewriter ────────────────────────────────────────────────────────────
 function useTypewriter(text: string, speed = 20) {
   const [displayed, setDisplayed] = useState("");
   const [done, setDone] = useState(false);
@@ -30,6 +31,7 @@ function useTypewriter(text: string, speed = 20) {
   return { displayed, done };
 }
 
+// ─── Constants ─────────────────────────────────────────────────────────────
 const LANG_FONT: Record<Lang, string> = {
   en: "var(--font-heading)",
   zh: "var(--font-zh)",
@@ -48,6 +50,21 @@ const RESET_CONFIRM: Record<Lang, string> = {
   ja: "言語を切り替えると会話がリセットされます。よろしいですか？",
 };
 
+// Speech recognition language codes
+const SPEECH_LANG: Record<Lang, string> = {
+  en: "en-US",
+  zh: "zh-CN",
+  ja: "ja-JP",
+};
+
+// Mic UI strings
+const MIC_TEXT = {
+  en: { start: "Speak", stop: "Stop", listening: "Listening…" },
+  zh: { start: "说话", stop: "停止", listening: "听着…" },
+  ja: { start: "話す", stop: "止める", listening: "聞いています…" },
+};
+
+// ─── Main component ────────────────────────────────────────────────────────
 export default function GuidePage() {
   const [lang, setLang] = useState<Lang>("en");
   const [stepIndex, setStepIndex] = useState(0);
@@ -57,28 +74,106 @@ export default function GuidePage() {
   const [finished, setFinished] = useState(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
 
+  // Voice states
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [isListening, setIsListening] = useState(false);
+  const [speechSupported, setSpeechSupported] = useState(false);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const recognitionRef = useRef<any>(null);
+
   const steps = STEPS[lang];
   const ui = UI_TEXT[lang];
   const currentStep = steps[stepIndex];
   const serifFont = LANG_FONT[lang];
   const isEn = lang === "en";
+  const mic = MIC_TEXT[lang];
 
   const { displayed, done } = useTypewriter(currentStep?.guideText ?? "");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { if (done) setInputEnabled(true); }, [done]);
+  // ── Detect speech support ──────────────────────────────────────────────
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setSpeechSupported(
+      "SpeechRecognition" in window || "webkitSpeechRecognition" in window
+    );
+  }, []);
 
+  // ── TTS: read question when typewriter finishes ────────────────────────
+  useEffect(() => {
+    if (!done || !voiceEnabled || typeof window === "undefined") return;
+    const text = currentStep?.guideText;
+    if (!text) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = SPEECH_LANG[lang];
+    utterance.rate = 0.88;
+    utterance.pitch = 1;
+    window.speechSynthesis.speak(utterance);
+  }, [done]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Cancel TTS + STT on language change ───────────────────────────────
+  useEffect(() => {
+    if (typeof window !== "undefined") window.speechSynthesis.cancel();
+    recognitionRef.current?.abort();
+    setIsListening(false);
+  }, [lang]);
+
+  // ── Cleanup on unmount ────────────────────────────────────────────────
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined") window.speechSynthesis.cancel();
+      recognitionRef.current?.abort();
+    };
+  }, []);
+
+  // ── Focus textarea when input opens ──────────────────────────────────
+  useEffect(() => { if (done) setInputEnabled(true); }, [done]);
   useEffect(() => {
     if (inputEnabled && currentStep?.inputType === "text") {
       setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [inputEnabled, currentStep]);
 
+  // ── Auto-scroll ───────────────────────────────────────────────────────
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, displayed]);
 
+  // ── STT: toggle microphone ────────────────────────────────────────────
+  const toggleListening = useCallback(() => {
+    if (isListening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) return;
+
+    const recognition = new SR();
+    recognition.lang = SPEECH_LANG[lang];
+    recognition.continuous = false;
+    recognition.interimResults = true;
+
+    recognition.onstart = () => setIsListening(true);
+    recognition.onend = () => setIsListening(false);
+    recognition.onerror = () => setIsListening(false);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    recognition.onresult = (event: any) => {
+      const transcript = Array.from(event.results)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .map((r: any) => r[0].transcript)
+        .join("");
+      setInput(transcript);
+    };
+
+    recognitionRef.current = recognition;
+    recognition.start();
+  }, [isListening, lang]);
+
+  // ── Language switcher ─────────────────────────────────────────────────
   const resetConversation = useCallback((newLang: Lang) => {
     setLang(newLang);
     setStepIndex(0);
@@ -93,16 +188,19 @@ export default function GuidePage() {
     const newLang = e.target.value as Lang;
     if (newLang === lang) return;
     if (messages.length > 0) {
-      if (!confirm(RESET_CONFIRM[lang])) {
-        e.target.value = lang;
-        return;
-      }
+      if (!confirm(RESET_CONFIRM[lang])) { e.target.value = lang; return; }
     }
     resetConversation(newLang);
   };
 
+  // ── Advance step ──────────────────────────────────────────────────────
   const advance = useCallback((answer: string) => {
     if (!answer.trim()) return;
+    // stop any speech
+    if (typeof window !== "undefined") window.speechSynthesis.cancel();
+    recognitionRef.current?.stop();
+    setIsListening(false);
+
     const newAnswers = { ...answers, [currentStep.id]: answer };
     setAnswers(newAnswers);
     setMessages(prev => [
@@ -134,7 +232,8 @@ export default function GuidePage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg)]">
-      {/* Top bar */}
+
+      {/* ── Top bar ──────────────────────────────────────────────────── */}
       <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border)] shrink-0">
         <Link
           href="/"
@@ -143,8 +242,8 @@ export default function GuidePage() {
           {ui.back}
         </Link>
 
-        <div className="flex items-center gap-5">
-          {/* Language dropdown */}
+        <div className="flex items-center gap-4">
+          {/* Language */}
           <div className="relative">
             <select
               value={lang}
@@ -155,11 +254,22 @@ export default function GuidePage() {
                 <option key={o.value} value={o.value}>{o.label}</option>
               ))}
             </select>
-            {/* Custom chevron */}
-            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] text-xs">
-              ▾
-            </span>
+            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] text-xs">▾</span>
           </div>
+
+          {/* TTS mute toggle */}
+          <button
+            onClick={() => {
+              const next = !voiceEnabled;
+              setVoiceEnabled(next);
+              if (!next && typeof window !== "undefined") window.speechSynthesis.cancel();
+            }}
+            title={voiceEnabled ? "Mute voice" : "Enable voice"}
+            className="text-base leading-none transition-opacity hover:opacity-80"
+            style={{ opacity: voiceEnabled ? 1 : 0.35 }}
+          >
+            {voiceEnabled ? "🔊" : "🔇"}
+          </button>
 
           {/* Progress */}
           <div className="flex items-center gap-2">
@@ -176,7 +286,7 @@ export default function GuidePage() {
         </div>
       </div>
 
-      {/* Conversation area */}
+      {/* ── Conversation area ─────────────────────────────────────────── */}
       <div className="flex-1 overflow-y-auto px-6 py-12">
         <div className="max-w-2xl mx-auto flex flex-col gap-10">
 
@@ -210,6 +320,8 @@ export default function GuidePage() {
 
             {inputEnabled && (
               <div className="animate-fade-up">
+
+                {/* ── Choice type ────────────────────────────────────── */}
                 {currentStep.inputType === "choice" ? (
                   <div className="flex flex-col gap-3">
                     {currentStep.choices?.map(c => (
@@ -222,26 +334,66 @@ export default function GuidePage() {
                       </button>
                     ))}
                   </div>
+
                 ) : (
+
+                  /* ── Text type ─────────────────────────────────────── */
                   <div className="flex flex-col gap-3">
-                    <textarea
-                      ref={inputRef}
-                      value={input}
-                      onChange={e => setInput(e.target.value)}
-                      onKeyDown={handleKeyDown}
-                      placeholder={currentStep.placeholder}
-                      rows={3}
-                      className="w-full bg-[var(--surface)] text-[var(--cream)] placeholder:text-[var(--muted)] border border-[var(--border)] rounded-xl px-5 py-4 text-sm leading-relaxed resize-none focus:outline-none focus:border-[var(--accent)] transition-colors"
-                    />
-                    <div className="flex items-center justify-between">
-                      <span className="text-[var(--muted)] text-xs">{ui.enterHint}</span>
-                      <div className="flex gap-2">
+                    <div className="relative">
+                      <textarea
+                        ref={inputRef}
+                        value={input}
+                        onChange={e => setInput(e.target.value)}
+                        onKeyDown={handleKeyDown}
+                        placeholder={isListening ? mic.listening : currentStep.placeholder}
+                        rows={3}
+                        className={`w-full bg-[var(--surface)] text-[var(--cream)] placeholder:text-[var(--muted)] border rounded-xl px-5 py-4 text-sm leading-relaxed resize-none focus:outline-none transition-colors ${
+                          isListening
+                            ? "border-[var(--accent)] placeholder:text-[var(--accent)]"
+                            : "border-[var(--border)] focus:border-[var(--accent)]"
+                        }`}
+                      />
+                      {/* Listening pulse ring */}
+                      {isListening && (
+                        <span className="absolute top-3 right-3 flex h-2 w-2">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent)] opacity-75" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--accent)]" />
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      {/* Status hint */}
+                      <span className="text-[var(--muted)] text-xs">
+                        {isListening ? mic.listening : ui.enterHint}
+                      </span>
+
+                      <div className="flex gap-2 items-center">
+                        {/* Skip */}
                         <button
                           onClick={() => advance("—")}
                           className="px-4 py-2 border border-[var(--border)] text-[var(--muted)] rounded-full text-xs hover:border-[var(--accent-dim)] transition-colors"
                         >
                           {lang === "zh" ? "跳过" : lang === "ja" ? "スキップ" : "Skip"}
                         </button>
+
+                        {/* Mic button — only shown if browser supports STT */}
+                        {speechSupported && (
+                          <button
+                            onClick={toggleListening}
+                            title={isListening ? mic.stop : mic.start}
+                            className={`flex items-center gap-1.5 px-4 py-2 border rounded-full text-xs font-medium transition-all duration-200 ${
+                              isListening
+                                ? "border-[var(--accent)] text-[var(--accent)] bg-[var(--surface)]"
+                                : "border-[var(--border)] text-[var(--muted)] hover:border-[var(--accent-dim)] hover:text-[var(--cream)]"
+                            }`}
+                          >
+                            <span>{isListening ? "⏹" : "🎤"}</span>
+                            <span>{isListening ? mic.stop : mic.start}</span>
+                          </button>
+                        )}
+
+                        {/* Continue */}
                         <button
                           onClick={() => advance(input)}
                           disabled={!input.trim()}
